@@ -1,7 +1,8 @@
 "use strict";
 
-var utils     = require("./lib/utils");
-var debug     = require("debug")("resp-mod");
+var utils         = require("./lib/utils");
+var debug         = require("debug")("resp-mod");
+var StringDecoder = require("string_decoder").StringDecoder;
 
 function RespModifier (opts) {
 
@@ -89,6 +90,31 @@ function RespModifier (opts) {
 
             req.headers["accept-encoding"] = "identity";
 
+            // Decode Buffer chunks with a StringDecoder so a multi-byte
+            // character split across chunk boundaries (e.g. at the 64KB
+            // fs.createReadStream boundary) is buffered until complete
+            // instead of each half becoming U+FFFD via chunk.toString().
+            var decoder = null;
+            // Raw chunks held only until the HTML check passes, so they
+            // can be replayed untouched if the response is not HTML.
+            var pendingRaw = force ? null : [];
+
+            function decode(chunk, encoding) {
+                if (!decoder) {
+                    decoder = new StringDecoder(typeof encoding === "string" ? encoding : "utf8");
+                }
+                return decoder.write(chunk);
+            }
+
+            function flushDecoder(chunk, encoding) {
+                if (!decoder) {
+                    return chunk ? chunk.toString(typeof encoding === "string" ? encoding : "utf8") : "";
+                }
+                var text = decoder.end(chunk);
+                decoder = null;
+                return text;
+            }
+
             function restore() {
                 res.writeHead = writeHead;
                 res.write = write;
@@ -106,12 +132,39 @@ function RespModifier (opts) {
                 }
 
                 if (string !== undefined) {
-                    var body = string instanceof Buffer ? string.toString(encoding) : string;
-                    // If this chunk appears to be valid, push onto the res.data stack
-                    if (force || (utils.isHtml(body) || utils.isHtml(res.data))) {
+                    var body;
+                    if (string instanceof Buffer) {
+                        if (pendingRaw) {
+                            pendingRaw.push(string);
+                        }
+                        body = decode(string, encoding);
+                    } else {
+                        // Flush any buffered partial character before the
+                        // already-decoded string chunk to preserve order.
+                        body = flushDecoder() + string;
+                    }
+                    // If this chunk appears to be valid, push onto the res.data stack.
+                    // An empty body means the chunk was only part of a
+                    // multi-byte character; wait for the next chunk
+                    // before deciding whether this is HTML.
+                    if (force || body === "" || utils.isHtml(body) || utils.isHtml(res.data)) {
+                        if (utils.isHtml(body) || utils.isHtml(res.data)) {
+                            pendingRaw = null;
+                        }
                         res.push(body);
                     } else {
                         restore();
+                        if (pendingRaw && pendingRaw.length) {
+                            var raw = pendingRaw;
+                            pendingRaw = null;
+                            raw.forEach(function (chunk) {
+                                write.call(res, chunk);
+                            });
+                            if (!(string instanceof Buffer)) {
+                                write.call(res, string, encoding);
+                            }
+                            return true;
+                        }
                         return write.call(res, string, encoding);
                     }
                 }
@@ -144,16 +197,34 @@ function RespModifier (opts) {
 
                 res.data = res.data || "";
 
-                if (typeof string === "string") {
-                    res.data += string;
-                }
-
                 if (string instanceof Buffer) {
-                    res.data += string.toString();
+                    // Complete any character split between the last
+                    // write() chunk and this final chunk.
+                    res.data += flushDecoder(string, encoding);
+                } else {
+                    res.data += flushDecoder();
+                    if (typeof string === "string") {
+                        res.data += string;
+                    }
                 }
 
                 if (!runPatches) {
                     return end.call(res, string, encoding);
+                }
+
+                if (!force && pendingRaw && !utils.isHtml(res.data)) {
+                    // Never confirmed as HTML (e.g. only partial
+                    // multi-byte chunks were seen): replay the raw
+                    // bytes untouched instead of the decoded text.
+                    restore();
+                    pendingRaw.forEach(function (chunk) {
+                        write.call(res, chunk);
+                    });
+                    pendingRaw = null;
+                    if (string !== undefined) {
+                        write.call(res, string, typeof encoding === "string" ? encoding : undefined);
+                    }
+                    return end.call(res);
                 }
 
                 // Check if our body is HTML, and if it does not already have the snippet.
@@ -163,9 +234,9 @@ function RespModifier (opts) {
                     runPatches = false;
                 }
                 if (res.data !== undefined && !res._header) {
-                    res.setHeader("content-length", Buffer.byteLength(res.data, encoding));
+                    res.setHeader("content-length", Buffer.byteLength(res.data, typeof encoding === "string" ? encoding : "utf8"));
                 }
-                end.call(res, res.data, encoding);
+                end.call(res, res.data, typeof encoding === "string" ? encoding : undefined);
             };
         }
     }
